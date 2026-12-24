@@ -94,14 +94,13 @@ class GroqLLMClient:
     def __repr__(self) -> str:
         return f"GroqLLMClient(model={self.model!r}, api_key='***')"
 
-    def chat(
+    def _validate_chat_params(
         self,
         messages: Sequence[Mapping[str, Any]],
         *,
-        temperature: float = 0.2,
-        max_tokens: int = 1024,
-    ) -> str:
-        """Send chat messages to the Groq API and return the assistant reply text."""
+        temperature: float,
+        max_tokens: int,
+    ) -> None:
         if not messages:
             raise LLMConfigError("messages must not be empty.")
         if isinstance(max_tokens, bool) or max_tokens < 1:
@@ -109,13 +108,30 @@ class GroqLLMClient:
         if temperature < 0.0 or temperature > 2.0:
             raise LLMConfigError("temperature must be between 0.0 and 2.0.")
 
+    def _create_completion(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | Mapping[str, Any] | None = None,
+        temperature: float = 0.2,
+        max_tokens: int = 1024,
+    ) -> Any:
+        self._validate_chat_params(messages, temperature=temperature, max_tokens=max_tokens)
+
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": [dict(msg) for msg in messages],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if tools:
+            kwargs["tools"] = [dict(tool) for tool in tools]
+            if tool_choice is not None:
+                kwargs["tool_choice"] = tool_choice
+
         try:
-            response = self._client.chat.completions.create(
-                model=self.model,
-                messages=[dict(msg) for msg in messages],
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
+            return self._client.chat.completions.create(**kwargs)
         except groq.AuthenticationError as exc:
             raise LLMAPIError(
                 "Groq authentication failed. Verify your GROQ_API_KEY.",
@@ -145,16 +161,85 @@ class GroqLLMClient:
         except (groq.GroqError, httpx.HTTPError) as exc:
             raise LLMAPIError(f"Groq API request failed: {exc}") from exc
 
+    def chat_with_tools(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | Mapping[str, Any] = "auto",
+        temperature: float = 0.2,
+        max_tokens: int = 1024,
+    ) -> dict[str, Any]:
+        """Call Groq Chat Completions with optional tool definitions.
+
+        Returns a normalized assistant message dict containing ``role``,
+        ``content`` (str or None), and ``tool_calls`` (list of dicts).
+        """
+        response = self._create_completion(
+            messages,
+            tools=tools,
+            tool_choice=tool_choice if tools else None,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+
         choices = getattr(response, "choices", None) or []
         if not choices:
             raise LLMAPIError("Groq API returned no completion choices.")
 
         message = getattr(choices[0], "message", None)
-        content = getattr(message, "content", None)
-        if not isinstance(content, str) or not content.strip():
+        if message is None:
+            raise LLMAPIError("Groq API returned a choice with no message.")
+
+        raw_content = getattr(message, "content", None)
+        content = raw_content.strip() if isinstance(raw_content, str) and raw_content.strip() else None
+
+        raw_tool_calls = getattr(message, "tool_calls", None) or []
+        normalized_calls: list[dict[str, Any]] = []
+        for idx, tc in enumerate(raw_tool_calls):
+            tc_id = getattr(tc, "id", None) or f"call_{idx}"
+            tc_type = getattr(tc, "type", None) or "function"
+            fn = getattr(tc, "function", None)
+            fn_name = getattr(fn, "name", "") if fn is not None else ""
+            fn_args = getattr(fn, "arguments", "{}") if fn is not None else "{}"
+            normalized_calls.append(
+                {
+                    "id": str(tc_id),
+                    "type": str(tc_type),
+                    "function": {
+                        "name": str(fn_name),
+                        "arguments": fn_args if isinstance(fn_args, str) else str(fn_args),
+                    },
+                }
+            )
+
+        if content is None and not normalized_calls:
             raise LLMAPIError("Groq API returned an empty response.")
 
-        return content.strip()
+        return {
+            "role": "assistant",
+            "content": content,
+            "tool_calls": normalized_calls,
+        }
+
+    def chat(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        temperature: float = 0.2,
+        max_tokens: int = 1024,
+    ) -> str:
+        """Send chat messages to the Groq API and return the assistant reply text."""
+        reply = self.chat_with_tools(
+            messages,
+            tools=None,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        content = reply.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise LLMAPIError("Groq API returned an empty response.")
+        return content
 
     def explain_code(
         self,
