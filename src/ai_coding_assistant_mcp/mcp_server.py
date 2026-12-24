@@ -10,6 +10,11 @@ from ai_coding_assistant_mcp.code_search import (
     format_search_results,
     search_code_in_repo,
 )
+from ai_coding_assistant_mcp.debugging import (
+    extract_code_window,
+    match_frame_to_repo_path,
+    parse_traceback,
+)
 from ai_coding_assistant_mcp.github_client import (
     GitHubAPIError,
     GitHubClient,
@@ -94,6 +99,80 @@ async def search_repo_code(
         return _format_controlled_error("searching repository code", exc)
 
     return format_search_results(query, matches)
+
+
+@mcp.tool()
+async def inspect_error(owner: str, repo: str, traceback_text: str) -> str:
+    """Parse a Python traceback and fetch source code context windows from the repository."""
+    parsed = parse_traceback(traceback_text)
+    if not parsed["is_valid"]:
+        return (
+            "Could not parse a valid Python traceback from the supplied text. "
+            "Please paste the full traceback including File/line frames and the final error line."
+        )
+
+    frames = parsed["frames"]
+    error_header = (
+        f"{parsed['error_type']}: {parsed['error_message']}"
+        if parsed["error_type"] and parsed["error_message"]
+        else (parsed["error_type"] or "Unknown error")
+    )
+
+    if not frames:
+        return (
+            f"Parsed error: {error_header}\n"
+            "No traceback frames (File \"...\", line N) were found to fetch from the repository."
+        )
+
+    try:
+        async with _client_factory() as client:
+            tree = await client.get_tree(owner, repo, ref="HEAD", recursive=True)
+            repo_paths = [
+                str(item.get("path") or "")
+                for item in tree.get("tree", [])
+                if item.get("type") == "blob" and item.get("path")
+            ]
+
+            sections: list[str] = [f"Error: {error_header}"]
+            skipped_frames: list[str] = []
+            seen_targets: set[tuple[str, int]] = set()
+            file_cache: dict[str, str] = {}
+
+            for frame in frames:
+                frame_file = frame["file"]
+                line_num = frame["line_number"]
+                func_name = frame["function"]
+                matched_path = match_frame_to_repo_path(frame_file, repo_paths)
+                if matched_path is None:
+                    skipped_frames.append(f"{frame_file}:{line_num} (not in repository or stdlib)")
+                    continue
+
+                if (matched_path, line_num) in seen_targets:
+                    continue
+                seen_targets.add((matched_path, line_num))
+
+                if matched_path not in file_cache:
+                    try:
+                        file_data = await client.get_file_content(owner, repo, matched_path)
+                        file_cache[matched_path] = file_data["content"]
+                    except (GitHubValidationError, GitHubAPIError) as exc:
+                        skipped_frames.append(f"{matched_path}:{line_num} ({exc})")
+                        continue
+
+                window = extract_code_window(file_cache[matched_path], line_num, radius=5)
+                sections.append(
+                    f"Frame: {matched_path}:{line_num} in {func_name}\n{window}"
+                )
+
+            if skipped_frames:
+                sections.append(
+                    "Skipped / Unmatched Frames:\n"
+                    + "\n".join(f"- {item}" for item in skipped_frames)
+                )
+
+            return "\n\n".join(sections)
+    except (GitHubValidationError, GitHubAPIError) as exc:
+        return _format_controlled_error("inspecting traceback in repository", exc)
 
 
 @mcp.resource(

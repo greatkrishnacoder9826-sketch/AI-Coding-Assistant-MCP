@@ -88,7 +88,7 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
         tool_names = {tool.name for tool in tools}
         self.assertEqual(
             tool_names,
-            {"list_repo_files", "read_repo_file", "search_repo_code"},
+            {"list_repo_files", "read_repo_file", "search_repo_code", "inspect_error"},
         )
 
         templates = await mcp_server.mcp.list_resource_templates()
