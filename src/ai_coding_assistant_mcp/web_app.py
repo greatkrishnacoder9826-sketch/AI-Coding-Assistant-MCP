@@ -1,0 +1,431 @@
+"""Starlette web backend serving the RepoX glassmorphic UI and MCP/Groq API."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import uvicorn
+from dotenv import load_dotenv
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from ai_coding_assistant_mcp import mcp_server
+from ai_coding_assistant_mcp.agent import CodingAgent
+from ai_coding_assistant_mcp.github_client import (
+    GitHubAPIError,
+    GitHubClient,
+    GitHubValidationError,
+)
+from ai_coding_assistant_mcp.llm_client import GroqLLMClient, LLMClientError
+from ai_coding_assistant_mcp.safe_edits import (
+    EditProposal,
+    SafeEditError,
+    apply_edit_proposal,
+    create_edit_proposal,
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8000
+
+
+class InProcessMCPSession:
+    """Adapter exposing the MCPServer tools, resources, and prompts to CodingAgent."""
+
+    def __init__(self, server: Any) -> None:
+        self._server = server
+
+    async def list_tools(self) -> Any:
+        tools = await self._server.list_tools()
+        return SimpleNamespace(tools=tools)
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        return await self._server.call_tool(name, arguments)
+
+    async def read_resource(self, uri: str) -> Any:
+        contents = await self._server.read_resource(uri)
+        return SimpleNamespace(contents=list(contents))
+
+    async def get_prompt(
+        self,
+        name: str,
+        arguments: dict[str, str] | None = None,
+    ) -> Any:
+        return await self._server.get_prompt(name, arguments)
+
+
+class RepoXState:
+    """Holds per-server agent session and pending safe-edit proposals."""
+
+    def __init__(
+        self,
+        *,
+        llm_factory: Callable[[], GroqLLMClient] = GroqLLMClient,
+        github_factory: Callable[[], GitHubClient] = GitHubClient,
+        server: Any = mcp_server.mcp,
+    ) -> None:
+        self.llm_factory = llm_factory
+        self.github_factory = github_factory
+        self.session = InProcessMCPSession(server)
+        self.agent: CodingAgent | None = None
+        self.active_owner: str | None = None
+        self.active_repo: str | None = None
+        self.pending_proposals: dict[str, EditProposal] = {}
+
+    def ensure_agent(self) -> CodingAgent:
+        if self.agent is None:
+            llm = self.llm_factory()
+            self.agent = CodingAgent(self.session, llm, max_rounds=6, max_turns=6)
+        return self.agent
+
+
+def _parse_repo_input(data: dict[str, Any]) -> tuple[str, str]:
+    slug = str(data.get("repo_slug") or "").strip()
+    if slug:
+        parts = [p.strip() for p in slug.split("/") if p.strip()]
+        if len(parts) != 2:
+            raise ValueError("Repository must be in 'owner/repo' format.")
+        return parts[0], parts[1]
+
+    owner = str(data.get("owner") or "").strip()
+    repo = str(data.get("repo") or "").strip()
+    if not owner or not repo:
+        raise ValueError("Both 'owner' and 'repo' are required.")
+    return owner, repo
+
+
+def _proposal_to_dict(proposal_id: str, proposal: EditProposal) -> dict[str, Any]:
+    return {
+        "proposal_id": proposal_id,
+        "owner": proposal.owner,
+        "repo": proposal.repo,
+        "path": proposal.path,
+        "original_sha": proposal.original_sha,
+        "branch_name": proposal.branch_name,
+        "base_branch": proposal.base_branch,
+        "commit_message": proposal.commit_message,
+        "summary": proposal.summary,
+        "diff": proposal.diff,
+        "original_content": proposal.original_content,
+        "proposed_content": proposal.proposed_content,
+    }
+
+
+def create_app(
+    *,
+    llm_factory: Callable[[], GroqLLMClient] = GroqLLMClient,
+    github_factory: Callable[[], GitHubClient] = GitHubClient,
+    load_env: bool = True,
+) -> Starlette:
+    """Create the Starlette ASGI application for RepoX."""
+    if load_env:
+        load_dotenv()
+
+    state = RepoXState(llm_factory=llm_factory, github_factory=github_factory)
+
+    async def index(_: Request) -> Response:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    async def health(_: Request) -> JSONResponse:
+        has_groq = bool((os.getenv("GROQ_API_KEY") or "").strip())
+        has_github = bool((os.getenv("GITHUB_TOKEN") or "").strip())
+        return JSONResponse(
+            {
+                "brand": "RepoX",
+                "status": "ok",
+                "groq_configured": has_groq,
+                "github_configured": has_github,
+                "active_repo": (
+                    f"{state.active_owner}/{state.active_repo}"
+                    if state.active_owner and state.active_repo
+                    else None
+                ),
+            }
+        )
+
+    async def connect_repo(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+            owner, repo = _parse_repo_input(body)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        try:
+            async with state.github_factory() as client:
+                repo_info = await client.get_repo(owner, repo)
+                branches = await client.list_branches(owner, repo, per_page=10)
+                entries = await client.list_directory(owner, repo, "")
+        except (GitHubValidationError, GitHubAPIError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        state.active_owner = owner
+        state.active_repo = repo
+
+        overview_lines = [
+            f"# {repo_info.get('full_name', f'{owner}/{repo}')}",
+            f"- Description: {repo_info.get('description') or 'No description provided.'}",
+            f"- Visibility: {'private' if repo_info.get('private') else 'public'}",
+            f"- Default branch: {repo_info.get('default_branch', 'main')}",
+            f"- Primary language: {repo_info.get('language') or 'N/A'}",
+            f"- Stars: {repo_info.get('stargazers_count', 0)} | Forks: {repo_info.get('forks_count', 0)} | Open issues: {repo_info.get('open_issues_count', 0)}",
+        ]
+        overview_text = "\n".join(overview_lines)
+
+        if state.agent is not None:
+            state.agent.active_repo = (owner, repo)
+            state.agent.repo_context = overview_text
+
+        return JSONResponse(
+            {
+                "owner": owner,
+                "repo": repo,
+                "full_name": repo_info.get("full_name", f"{owner}/{repo}"),
+                "description": repo_info.get("description") or "No description provided.",
+                "default_branch": repo_info.get("default_branch", "main"),
+                "language": repo_info.get("language") or "N/A",
+                "private": bool(repo_info.get("private")),
+                "stars": repo_info.get("stargazers_count", 0),
+                "open_issues": repo_info.get("open_issues_count", 0),
+                "html_url": repo_info.get("html_url", ""),
+                "branches": [b.get("name") for b in branches if b.get("name")],
+                "entries": entries,
+                "overview": overview_text,
+            }
+        )
+
+    async def list_files(request: Request) -> JSONResponse:
+        owner = request.query_params.get("owner") or state.active_owner or ""
+        repo = request.query_params.get("repo") or state.active_repo or ""
+        path = request.query_params.get("path", "")
+        if not owner or not repo:
+            return JSONResponse({"error": "Connect a repository first."}, status_code=400)
+
+        try:
+            async with state.github_factory() as client:
+                entries = await client.list_directory(owner, repo, path)
+            return JSONResponse({"owner": owner, "repo": repo, "path": path, "entries": entries})
+        except (GitHubValidationError, GitHubAPIError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def read_file(request: Request) -> JSONResponse:
+        owner = request.query_params.get("owner") or state.active_owner or ""
+        repo = request.query_params.get("repo") or state.active_repo or ""
+        path = request.query_params.get("path", "")
+        if not owner or not repo or not path:
+            return JSONResponse({"error": "owner, repo, and path are required."}, status_code=400)
+
+        try:
+            async with state.github_factory() as client:
+                file_data = await client.get_file_content(owner, repo, path)
+            return JSONResponse(file_data)
+        except (GitHubValidationError, GitHubAPIError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def _maybe_register_agent_proposal(agent: CodingAgent) -> dict[str, Any] | None:
+        proposals = [
+            step
+            for step in agent.tool_history
+            if step.get("name") == "propose_edit"
+            and not str(step.get("result", "")).startswith("Error")
+        ]
+        if not proposals:
+            return None
+
+        args = proposals[-1].get("arguments") or {}
+        p_owner = str(args.get("owner") or "").strip()
+        p_repo = str(args.get("repo") or "").strip()
+        p_path = str(args.get("path") or "").strip()
+        p_content = args.get("proposed_content")
+        p_summary = str(args.get("summary") or "").strip()
+        if not (p_owner and p_repo and p_path and isinstance(p_content, str)):
+            return None
+
+        async with state.github_factory() as client:
+            proposal = await create_edit_proposal(
+                client,
+                p_owner,
+                p_repo,
+                p_path,
+                p_content,
+                summary=p_summary,
+            )
+        pid = uuid.uuid4().hex[:12]
+        state.pending_proposals[pid] = proposal
+        return _proposal_to_dict(pid, proposal)
+
+    async def chat(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+
+        message = str(body.get("message") or "").strip()
+        if not message:
+            return JSONResponse({"error": "message must not be empty."}, status_code=400)
+
+        owner = str(body.get("owner") or state.active_owner or "").strip()
+        repo = str(body.get("repo") or state.active_repo or "").strip()
+
+        try:
+            agent = state.ensure_agent()
+            if owner and repo and agent.active_repo != (owner, repo):
+                try:
+                    await agent.load_repo_context(owner, repo)
+                except Exception:
+                    pass
+            answer = await agent.ask(message)
+            detected_proposal = await _maybe_register_agent_proposal(agent)
+        except LLMClientError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+        except (GitHubValidationError, GitHubAPIError, SafeEditError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        return JSONResponse(
+            {
+                "answer": answer,
+                "tool_history": [
+                    {"name": s["name"], "arguments": s["arguments"]} for s in agent.tool_history
+                ],
+                "turn_count": agent.memory.turn_count,
+                "detected_proposal": detected_proposal,
+            }
+        )
+
+    async def debug_traceback(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+
+        traceback_text = str(body.get("traceback_text") or "").strip()
+        if not traceback_text:
+            return JSONResponse({"error": "traceback_text must not be empty."}, status_code=400)
+
+        owner = str(body.get("owner") or state.active_owner or "").strip()
+        repo = str(body.get("repo") or state.active_repo or "").strip()
+        if not owner or not repo:
+            return JSONResponse({"error": "Connect a repository first."}, status_code=400)
+
+        try:
+            agent = state.ensure_agent()
+            if agent.active_repo != (owner, repo):
+                try:
+                    await agent.load_repo_context(owner, repo)
+                except Exception:
+                    pass
+            diagnosis = await agent.ask_with_prompt(
+                "debug_error_prompt",
+                {"owner": owner, "repo": repo, "traceback_text": traceback_text},
+            )
+        except LLMClientError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
+        return JSONResponse(
+            {
+                "diagnosis": diagnosis,
+                "tool_history": [
+                    {"name": s["name"], "arguments": s["arguments"]} for s in agent.tool_history
+                ],
+                "turn_count": agent.memory.turn_count,
+            }
+        )
+
+    async def propose_edit_endpoint(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+
+        owner = str(body.get("owner") or state.active_owner or "").strip()
+        repo = str(body.get("repo") or state.active_repo or "").strip()
+        path = str(body.get("path") or "").strip()
+        proposed_content = body.get("proposed_content")
+        summary = str(body.get("summary") or "").strip()
+
+        if not owner or not repo or not path:
+            return JSONResponse({"error": "owner, repo, and path are required."}, status_code=400)
+        if not isinstance(proposed_content, str):
+            return JSONResponse({"error": "proposed_content must be a string."}, status_code=400)
+
+        try:
+            async with state.github_factory() as client:
+                proposal = await create_edit_proposal(
+                    client,
+                    owner,
+                    repo,
+                    path,
+                    proposed_content,
+                    summary=summary,
+                )
+        except (GitHubValidationError, GitHubAPIError, SafeEditError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        pid = uuid.uuid4().hex[:12]
+        state.pending_proposals[pid] = proposal
+        return JSONResponse(_proposal_to_dict(pid, proposal))
+
+    async def apply_edit_endpoint(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+
+        proposal_id = str(body.get("proposal_id") or "").strip()
+        approved = bool(body.get("approved", False))
+        proposal = state.pending_proposals.get(proposal_id)
+        if proposal is None:
+            return JSONResponse({"error": "Edit proposal not found or expired."}, status_code=404)
+
+        try:
+            async with state.github_factory() as client:
+                if not approved:
+                    try:
+                        await apply_edit_proposal(client, proposal, approved=False)
+                    except SafeEditError as exc:
+                        state.pending_proposals.pop(proposal_id, None)
+                        return JSONResponse({"applied": False, "message": str(exc)})
+
+                result = await apply_edit_proposal(client, proposal, approved=True)
+        except (GitHubValidationError, GitHubAPIError, SafeEditError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        state.pending_proposals.pop(proposal_id, None)
+        return JSONResponse(result)
+
+    async def clear_session(_: Request) -> JSONResponse:
+        if state.agent is not None:
+            state.agent.clear_history()
+        return JSONResponse({"cleared": True, "turn_count": 0})
+
+    routes = [
+        Route("/", index, methods=["GET"]),
+        Route("/api/health", health, methods=["GET"]),
+        Route("/api/connect", connect_repo, methods=["POST"]),
+        Route("/api/files", list_files, methods=["GET"]),
+        Route("/api/file", read_file, methods=["GET"]),
+        Route("/api/chat", chat, methods=["POST"]),
+        Route("/api/debug", debug_traceback, methods=["POST"]),
+        Route("/api/propose-edit", propose_edit_endpoint, methods=["POST"]),
+        Route("/api/apply-edit", apply_edit_endpoint, methods=["POST"]),
+        Route("/api/clear", clear_session, methods=["POST"]),
+        Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static"),
+    ]
+    return Starlette(routes=routes)
+
+
+def main() -> None:
+    """Launch the RepoX web UI server on localhost:8000."""
+    app = create_app()
+    uvicorn.run(app, host=DEFAULT_HOST, port=DEFAULT_PORT, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

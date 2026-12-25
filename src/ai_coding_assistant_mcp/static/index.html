@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RepoX — MCP Coding Intelligence</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- SVG Liquid Distortion Filters -->
+  <svg class="svg-filters" aria-hidden="true">
+    <defs>
+      <filter id="liquid-distort" x="-25%" y="-25%" width="150%" height="150%">
+        <feTurbulence
+          id="liquid-turbulence"
+          type="fractalNoise"
+          baseFrequency="0.012 0.018"
+          numOctaves="3"
+          seed="7"
+          result="noise"
+        >
+          <animate
+            attributeName="baseFrequency"
+            dur="14s"
+            values="0.011 0.017;0.018 0.011;0.011 0.017"
+            repeatCount="indefinite"
+          />
+        </feTurbulence>
+        <feDisplacementMap
+          in="SourceGraphic"
+          in2="noise"
+          scale="38"
+          xChannelSelector="R"
+          yChannelSelector="G"
+        />
+      </filter>
+
+      <filter id="liquid-ripple" x="-20%" y="-20%" width="140%" height="140%">
+        <feTurbulence
+          type="turbulence"
+          baseFrequency="0.02 0.03"
+          numOctaves="2"
+          seed="3"
+          result="turb"
+        >
+          <animate
+            attributeName="baseFrequency"
+            dur="9s"
+            values="0.018 0.028;0.028 0.018;0.018 0.028"
+            repeatCount="indefinite"
+          />
+        </feTurbulence>
+        <feDisplacementMap
+          in="SourceGraphic"
+          in2="turb"
+          scale="16"
+          xChannelSelector="R"
+          yChannelSelector="B"
+        />
+      </filter>
+    </defs>
+  </svg>
+
+  <!-- Liquid Distorted Neon Orange-Red-Green Ambient Backdrop -->
+  <div class="ambient-stage" aria-hidden="true">
+    <div class="liquid-layer">
+      <div class="orb orb-orange"></div>
+      <div class="orb orb-red"></div>
+      <div class="orb orb-green"></div>
+      <div class="orb orb-core"></div>
+    </div>
+    <div id="cursor-aura" class="cursor-aura"></div>
+    <div class="grid-vignette"></div>
+  </div>
+
+  <!-- Main Glassmorphic App Shell -->
+  <div class="app-shell">
+    <!-- Top Glass Bar -->
+    <header class="glass-panel top-bar">
+      <div class="brand-wrap">
+        <div class="brand-liquid-halo" aria-hidden="true"></div>
+        <div class="brand-emblem" aria-hidden="true">
+          <svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="repoxGrad" x1="4" y1="4" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#ff8c3b" />
+                <stop offset="52%" stop-color="#ff1a35" />
+                <stop offset="100%" stop-color="#00ff9d" />
+              </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="36" height="36" rx="11" stroke="url(#repoxGrad)" stroke-width="2" fill="rgba(10,10,12,0.75)" />
+            <path d="M12 13L28 27M28 13L12 27" stroke="url(#repoxGrad)" stroke-width="3" stroke-linecap="round" />
+            <circle cx="20" cy="20" r="3" fill="#00ff9d" />
+          </svg>
+        </div>
+        <div class="brand-lockup">
+          <h1 class="brand-title">Repo<span>X</span></h1>
+          <div class="brand-meta">
+            <span class="brand-sub">MCP × GROQ ENGINE</span>
+            <span class="brand-tag">AUTONOMOUS PR GUARD</span>
+          </div>
+        </div>
+      </div>
+
+      <form id="connect-form" class="repo-connect">
+        <div class="input-pill">
+          <span class="pill-prefix">github.com/</span>
+          <input
+            id="repo-input"
+            type="text"
+            value="Krishna19960/test-buggy-repo"
+            placeholder="owner/repo"
+            autocomplete="off"
+            required
+          />
+        </div>
+        <button id="connect-btn" type="submit" class="btn btn-neon">
+          <span>Connect</span>
+        </button>
+      </form>
+
+      <div class="status-cluster">
+        <div id="health-pill" class="status-pill" title="API Configuration Status">
+          <span class="dot"></span>
+          <span id="health-text">Checking...</span>
+        </div>
+        <button id="clear-btn" type="button" class="btn btn-ghost" title="Clear conversation memory">
+          Clear Memory
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 2-Column Workspace -->
+    <main class="workspace">
+      <!-- Left Glass Sidebar: Repo Context & File Explorer -->
+      <aside class="glass-panel sidebar">
+        <div class="sidebar-section">
+          <div class="section-head">
+            <h2>Repository</h2>
+            <button id="refresh-btn" type="button" class="icon-btn" title="Refresh overview & files">
+              ↻
+            </button>
+          </div>
+          <div id="repo-meta" class="repo-meta empty-state">
+            Connect a repository to inspect its branches, files, and metadata.
+          </div>
+        </div>
+
+        <div class="sidebar-section files-section">
+          <div class="section-head">
+            <h2>Explorer</h2>
+            <span id="current-path" class="path-chip">/</span>
+          </div>
+          <div id="file-list" class="file-list">
+            <div class="empty-state">No files loaded yet.</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Right Glass Stage: Tabs + Interactive Output -->
+      <section class="glass-panel stage">
+        <nav class="mode-tabs" role="tablist">
+          <button class="tab-btn active" data-tab="chat" role="tab" aria-selected="true">
+            Agent Chat
+          </button>
+          <button class="tab-btn" data-tab="debug" role="tab" aria-selected="false">
+            Debug Traceback
+          </button>
+          <button class="tab-btn" data-tab="edit" role="tab" aria-selected="false">
+            Safe Edit &amp; PR
+          </button>
+          <button class="tab-btn" data-tab="viewer" role="tab" aria-selected="false">
+            File Viewer
+          </button>
+        </nav>
+
+        <!-- TAB 1: Agent Chat -->
+        <div id="tab-chat" class="tab-pane active">
+          <div id="chat-feed" class="chat-feed">
+            <div class="welcome-card">
+              <div class="welcome-badge">LIVE MCP TOOLS READY</div>
+              <h3>Inspect, Debug &amp; Propose Safe Fixes</h3>
+              <p>
+                Ask anything about the connected GitHub repository. RepoX routes tool calls through MCP
+                (<code>list_repo_files</code>, <code>read_repo_file</code>, <code>search_repo_code</code>,
+                <code>inspect_error</code>, <code>propose_edit</code>) with bounded turn memory.
+              </p>
+              <div class="quick-chips">
+                <button class="chip" data-prompt="Find where print is used in this repo.">
+                  Search <code>print</code>
+                </button>
+                <button class="chip" data-prompt="Read dummy.py and explain any bugs you find.">
+                  Explain bugs
+                </button>
+                <button class="chip" data-prompt="Propose a fix for dummy.py using propose_edit.">
+                  Propose a fix
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <form id="chat-form" class="composer">
+            <input
+              id="chat-input"
+              type="text"
+              placeholder="Ask RepoX about this repository (or request a safe edit)..."
+              autocomplete="off"
+            />
+            <button id="chat-send-btn" type="submit" class="btn btn-neon">Send</button>
+          </form>
+        </div>
+
+        <!-- TAB 2: Debug Traceback -->
+        <div id="tab-debug" class="tab-pane">
+          <div class="pane-scroll">
+            <form id="debug-form" class="stack-form">
+              <label class="field-label" for="traceback-input">
+                Paste Python Traceback (triggers <code>inspect_error</code> + 5-section diagnosis)
+              </label>
+              <textarea
+                id="traceback-input"
+                rows="6"
+                placeholder='Traceback (most recent call last):
+  File "dummy.py", line 4, in <module>
+    z = print("z",z)
+NameError: name &#39;z&#39; is not defined'
+              ></textarea>
+              <div class="form-actions">
+                <button
+                  id="fill-sample-tb"
+                  type="button"
+                  class="btn btn-ghost"
+                >
+                  Load Sample Traceback
+                </button>
+                <button id="debug-submit-btn" type="submit" class="btn btn-neon">
+                  Diagnose Error
+                </button>
+              </div>
+            </form>
+            <div id="debug-output" class="result-card hidden"></div>
+          </div>
+        </div>
+
+        <!-- TAB 3: Safe Edit & PR Gate -->
+        <div id="tab-edit" class="tab-pane">
+          <div class="pane-scroll">
+            <form id="propose-form" class="stack-form">
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="edit-path">Target File Path</label>
+                  <input id="edit-path" type="text" value="dummy.py" placeholder="src/app.py" required />
+                </div>
+                <div>
+                  <label class="field-label" for="edit-summary">Commit / PR Summary</label>
+                  <input
+                    id="edit-summary"
+                    type="text"
+                    value="Fix NameError by computing z before print"
+                    placeholder="Describe the fix"
+                  />
+                </div>
+              </div>
+
+              <div class="field-row">
+                <label class="field-label" for="edit-content">Proposed File Content (UTF-8)</label>
+                <button id="load-current-file-btn" type="button" class="mini-link">
+                  Load Current File from Repo
+                </button>
+              </div>
+              <textarea
+                id="edit-content"
+                rows="7"
+                placeholder="Enter updated file content to preview unified diff..."
+              ></textarea>
+
+              <div class="form-actions">
+                <button id="propose-btn" type="submit" class="btn btn-neon">
+                  Preview Unified Diff (Read-Only)
+                </button>
+              </div>
+            </form>
+
+            <!-- Diff Preview + Human Approval Gate -->
+            <div id="proposal-gate" class="result-card hidden">
+              <div class="gate-header">
+                <div>
+                  <span class="gate-tag">HUMAN APPROVAL GATE</span>
+                  <h3 id="proposal-title">Unified Diff Preview</h3>
+                  <p id="proposal-meta" class="muted"></p>
+                </div>
+                <div class="gate-actions">
+                  <button id="reject-pr-btn" type="button" class="btn btn-ghost">
+                    Reject (n)
+                  </button>
+                  <button id="approve-pr-btn" type="button" class="btn btn-green">
+                    Approve &amp; Open PR (y)
+                  </button>
+                </div>
+              </div>
+              <pre id="diff-view" class="diff-view"></pre>
+              <div id="apply-result" class="apply-banner hidden"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: File Viewer -->
+        <div id="tab-viewer" class="tab-pane">
+          <div class="pane-scroll">
+            <div class="viewer-header">
+              <div>
+                <h3 id="viewer-filename">No file selected</h3>
+                <p id="viewer-meta" class="muted">Click any file in the Explorer sidebar to inspect it.</p>
+              </div>
+              <button id="send-to-edit-btn" type="button" class="btn btn-ghost hidden">
+                Edit in Safe Edit Gate →
+              </button>
+            </div>
+            <pre id="viewer-code" class="code-view"># Select a file from the left Explorer panel.</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
