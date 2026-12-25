@@ -87,6 +87,22 @@ def _encode_path_segments(path: str) -> str:
     return "/".join(quote(segment, safe="") for segment in path.split("/"))
 
 
+def _validate_branch_name(branch: str, field_name: str = "branch") -> str:
+    """Validate a Git branch name."""
+    cleaned = branch.strip()
+    if not cleaned:
+        raise GitHubValidationError(f"{field_name} must not be empty.")
+    if (
+        cleaned.startswith("/")
+        or cleaned.endswith("/")
+        or "//" in cleaned
+        or ".." in cleaned
+        or any(ch.isspace() or ch in ("\\", "\0", "~", "^", ":", "?", "*", "[") for ch in cleaned)
+    ):
+        raise GitHubValidationError(f"Invalid {field_name}: {branch!r}")
+    return cleaned
+
+
 def _validate_positive_int(value: int, field_name: str) -> int:
     """Ensure integer IDs and pagination parameters are positive."""
     if isinstance(value, bool) or value < 1:
@@ -602,4 +618,83 @@ class GitHubClient:
             json_body=payload,
             require_auth=True,
             action_description="create a pull request",
+        )
+
+    # ------------------------------------------------------------------
+    # Branches & File Writes (Authenticated)
+    # ------------------------------------------------------------------
+
+    async def create_branch(
+        self,
+        owner: str,
+        repo: str,
+        new_branch: str,
+        base_branch: str = "main",
+    ) -> dict[str, Any]:
+        """Create ``new_branch`` pointing to the head commit of ``base_branch``."""
+        owner_clean = _validate_identifier(owner, "owner")
+        repo_clean = _validate_identifier(repo, "repo")
+        new_clean = _validate_branch_name(new_branch, "new_branch")
+        base_clean = _validate_branch_name(base_branch, "base_branch")
+
+        encoded_base = "/".join(quote(part, safe="") for part in base_clean.split("/"))
+        ref_data = await self._request(
+            "GET",
+            f"/repos/{owner_clean}/{repo_clean}/git/ref/heads/{encoded_base}",
+        )
+        base_sha = (ref_data.get("object") or {}).get("sha")
+        if not base_sha:
+            raise GitHubAPIError(
+                f"Could not resolve commit SHA for base branch {base_clean!r}."
+            )
+
+        return await self._request(
+            "POST",
+            f"/repos/{owner_clean}/{repo_clean}/git/refs",
+            json_body={
+                "ref": f"refs/heads/{new_clean}",
+                "sha": base_sha,
+            },
+            require_auth=True,
+            action_description="create a branch",
+        )
+
+    async def update_file_content(
+        self,
+        owner: str,
+        repo: str,
+        path: str,
+        new_content: str,
+        message: str,
+        branch: str,
+        sha: str,
+    ) -> dict[str, Any]:
+        """Commit updated UTF-8 file content to ``branch`` using the expected ``sha``."""
+        owner_clean = _validate_identifier(owner, "owner")
+        repo_clean = _validate_identifier(repo, "repo")
+        norm_path = _normalize_repo_path(path)
+        if not norm_path:
+            raise GitHubValidationError("path must point to a file, not the repository root.")
+        message_clean = message.strip()
+        if not message_clean:
+            raise GitHubValidationError("commit message must not be empty.")
+        branch_clean = _validate_branch_name(branch, "branch")
+        sha_clean = sha.strip()
+        if not sha_clean:
+            raise GitHubValidationError("sha must not be empty.")
+
+        encoded_path = _encode_path_segments(norm_path)
+        encoded_content = base64.b64encode(new_content.encode("utf-8")).decode("ascii")
+
+        return await self._request(
+            "PUT",
+            f"/repos/{owner_clean}/{repo_clean}/contents/{encoded_path}",
+            json_body={
+                "message": message_clean,
+                "content": encoded_content,
+                "sha": sha_clean,
+                "branch": branch_clean,
+            },
+            require_auth=True,
+            action_description="update a repository file",
         )

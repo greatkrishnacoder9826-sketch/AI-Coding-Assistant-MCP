@@ -20,6 +20,7 @@ from ai_coding_assistant_mcp.github_client import (
     GitHubClient,
     GitHubValidationError,
 )
+from ai_coding_assistant_mcp.safe_edits import SafeEditError, create_edit_proposal
 
 mcp = MCPServer(
     "ai-coding-assistant",
@@ -173,6 +174,44 @@ async def inspect_error(owner: str, repo: str, traceback_text: str) -> str:
             return "\n\n".join(sections)
     except (GitHubValidationError, GitHubAPIError) as exc:
         return _format_controlled_error("inspecting traceback in repository", exc)
+
+
+@mcp.tool()
+async def propose_edit(
+    owner: str,
+    repo: str,
+    path: str,
+    proposed_content: str,
+    summary: str = "",
+) -> str:
+    """Create a read-only edit proposal with a unified diff (never writes or opens a PR)."""
+    try:
+        async with _client_factory() as client:
+            proposal = await create_edit_proposal(
+                client,
+                owner,
+                repo,
+                path,
+                proposed_content,
+                summary=summary,
+            )
+    except (GitHubValidationError, GitHubAPIError, SafeEditError) as exc:
+        return _format_controlled_error("proposing file edit", exc)
+
+    return "\n".join(
+        [
+            f"Edit Proposal for {proposal.owner}/{proposal.repo}:{proposal.path}",
+            f"- Base branch: {proposal.base_branch}",
+            f"- Suggested branch: {proposal.branch_name}",
+            f"- Commit message: {proposal.commit_message}",
+            f"- Original SHA: {proposal.original_sha}",
+            "- Status: Proposal only (NO changes written; explicit human approval required).",
+            "",
+            "```diff",
+            proposal.diff,
+            "```",
+        ]
+    )
 
 
 @mcp.resource(
