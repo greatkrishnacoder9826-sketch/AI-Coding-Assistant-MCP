@@ -11,6 +11,7 @@ from ai_coding_assistant_mcp.code_search import (
     search_code_in_repo,
 )
 from ai_coding_assistant_mcp.debugging import (
+    build_debug_prompt,
     extract_code_window,
     match_frame_to_repo_path,
     parse_traceback,
@@ -269,15 +270,12 @@ def code_review_prompt(owner: str, repo: str, path: str) -> str:
 )
 def debug_error_prompt(owner: str, repo: str, traceback_text: str = "") -> str:
     """Return structured debugging instructions (use only when requested)."""
-    tb_section = (
-        f"\nTraceback:\n```text\n{traceback_text.strip()}\n```\n"
-        if traceback_text.strip()
-        else "\nAsk the user for the traceback if none was provided yet.\n"
-    )
+    if traceback_text.strip():
+        return build_debug_prompt(traceback_text, owner, repo)
     return (
         f"Diagnose a Python error in `{owner}/{repo}`.\n"
-        "Use `inspect_error` (and `read_repo_file` / `search_repo_code` if needed) to gather source evidence.\n"
-        f"{tb_section}"
+        "Ask the user for the traceback if none was provided yet, then use `inspect_error` "
+        "(and `read_repo_file` / `search_repo_code` if needed) to gather source evidence.\n"
         "Format your diagnosis into 5 sections:\n"
         "1. What the error says\n"
         "2. Likely cause\n"
