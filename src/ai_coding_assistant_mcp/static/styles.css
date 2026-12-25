@@ -939,6 +939,28 @@ code {
   border-radius: 999px;
 }
 
+/* ---------- Modal Overlay ---------- */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  background: rgba(4, 4, 6, 0.72);
+  backdrop-filter: blur(10px);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 480px;
+  padding: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: var(--bg-elevated-strong);
+}
+
 @media (max-width: 900px) {
   body {
     overflow: auto;

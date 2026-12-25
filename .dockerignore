@@ -1,0 +1,13 @@
+.git
+.gitignore
+.venv
+.env
+.env.example
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+scripts/
+LEARNING_LOG.md
+AI_Coding_Assistant_MCP_10_Day_Blueprint.md
+uv.lock

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -240,6 +241,58 @@ class WebAppTests(unittest.TestCase):
         clr = client.post("/api/clear")
         self.assertEqual(clr.status_code, 200)
         self.assertTrue(clr.json()["cleared"])
+
+    def test_passcode_guard_blocks_unauthorized_pr_apply(self) -> None:
+        client, write_log = self._make_test_client()
+        with patch.dict(os.environ, {"REPOX_PR_PASSCODE": "secret123"}):
+            health = client.get("/api/health").json()
+            self.assertTrue(health["passcode_required"])
+
+            client.post("/api/connect", json={"repo_slug": "octocat/buggy"})
+            prop = client.post(
+                "/api/propose-edit",
+                json={
+                    "path": "dummy.py",
+                    "proposed_content": 'x = 1\nz = 2\nprint("z", z)\n',
+                    "summary": "Fix NameError",
+                },
+            )
+            pid = prop.json()["proposal_id"]
+
+            blocked = client.post(
+                "/api/apply-edit",
+                json={"proposal_id": pid, "approved": True, "passcode": "wrong"},
+            )
+            self.assertEqual(blocked.status_code, 403)
+            self.assertEqual(write_log, [])
+
+            allowed = client.post(
+                "/api/apply-edit",
+                json={"proposal_id": pid, "approved": True, "passcode": "secret123"},
+            )
+            self.assertEqual(allowed.status_code, 200)
+            self.assertTrue(allowed.json()["applied"])
+
+    def test_multi_user_sessions_are_isolated(self) -> None:
+        client, _ = self._make_test_client()
+        hdr_a = {"X-RepoX-Session": "friend-alice"}
+        hdr_b = {"X-RepoX-Session": "friend-bob"}
+
+        client.post("/api/connect", json={"repo_slug": "octocat/buggy"}, headers=hdr_a)
+        health_a = client.get("/api/health", headers=hdr_a).json()
+        health_b = client.get("/api/health", headers=hdr_b).json()
+
+        self.assertEqual(health_a["active_repo"], "octocat/buggy")
+        self.assertIsNone(health_b["active_repo"])
+
+        keys_res = client.post(
+            "/api/session-keys",
+            json={"github_token": "ghp_alice_only"},
+            headers=hdr_a,
+        )
+        self.assertTrue(keys_res.json()["using_custom_github"])
+        self.assertTrue(client.get("/api/health", headers=hdr_a).json()["using_custom_github"])
+        self.assertFalse(client.get("/api/health", headers=hdr_b).json()["using_custom_github"])
 
 
 if __name__ == "__main__":

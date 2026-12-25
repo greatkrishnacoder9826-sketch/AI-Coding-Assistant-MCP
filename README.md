@@ -1,3 +1,13 @@
+---
+title: RepoX
+emoji: 🔥
+colorFrom: red
+colorTo: yellow
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 <div align="center">
 
 # RepoX — AI Coding Assistant with MCP
@@ -121,7 +131,15 @@ uv run ai-coding-assistant-mcp Krishna19960/test-buggy-repo
 ```
 Then open `http://127.0.0.1:8000` in your browser.
 
-### 5. Run Tests & Portfolio Demo
+### 5. Deploy Free on Hugging Face Spaces (Docker)
+1. Create a new Space on Hugging Face (`SDK: Docker`, `Blank`).
+2. Add Secrets in Space **Settings → Variables and secrets**:
+   - `GROQ_API_KEY`
+   - `GITHUB_TOKEN` (Fine-Grained PAT scoped strictly to your demo repo)
+   - `REPOX_PR_PASSCODE` *(recommended for public Spaces so visitors cannot open PRs without your passcode)*
+3. Push this repository to your Hugging Face Space remote (`Dockerfile` + `README.md` YAML metadata are already configured for port `7860`).
+
+### 6. Run Tests & Portfolio Demo
 ```powershell
 # Run all unit, integration, and web UI tests (offline mocked)
 .venv\Scripts\python.exe -m unittest discover -s tests -v

@@ -1,11 +1,23 @@
 /* RepoX Interactive Client Logic */
 
+function getSessionId() {
+  const key = "repox_session_id";
+  let existing = localStorage.getItem(key);
+  if (!existing) {
+    existing = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : `sess_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+    localStorage.setItem(key, existing);
+  }
+  return existing;
+}
+
 const state = {
+  sessionId: getSessionId(),
   owner: "Krishna19960",
   repo: "test-buggy-repo",
   currentPath: "",
   activeProposalId: null,
   viewedFile: null,
+  passcodeRequired: false,
 };
 
 const el = {
@@ -15,6 +27,13 @@ const el = {
   connectBtn: document.getElementById("connect-btn"),
   refreshBtn: document.getElementById("refresh-btn"),
   clearBtn: document.getElementById("clear-btn"),
+  keysBtn: document.getElementById("keys-btn"),
+  keysModal: document.getElementById("keys-modal"),
+  keysCloseBtn: document.getElementById("keys-close-btn"),
+  keysForm: document.getElementById("keys-form"),
+  keysResetBtn: document.getElementById("keys-reset-btn"),
+  customGithubInput: document.getElementById("custom-github-input"),
+  customGroqInput: document.getElementById("custom-groq-input"),
   healthPill: document.getElementById("health-pill"),
   healthText: document.getElementById("health-text"),
   repoMeta: document.getElementById("repo-meta"),
@@ -74,7 +93,11 @@ el.tabBtns.forEach((btn) => {
 
 async function apiJson(url, options = {}) {
   const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    headers: {
+      "Content-Type": "application/json",
+      "X-RepoX-Session": state.sessionId,
+      ...(options.headers || {}),
+    },
     ...options,
   });
   const data = await res.json();
@@ -87,10 +110,13 @@ async function apiJson(url, options = {}) {
 async function checkHealth() {
   try {
     const data = await apiJson("/api/health");
+    state.passcodeRequired = Boolean(data.passcode_required);
     const ready = data.groq_configured && data.github_configured;
     el.healthPill.className = `status-pill ${ready ? "ready" : "warn"}`;
     if (ready) {
-      el.healthText.textContent = "MCP + Groq Ready";
+      el.healthText.textContent = data.using_custom_github || data.using_custom_groq
+        ? "Custom Session Keys"
+        : "MCP + Groq Ready";
     } else {
       const missing = [];
       if (!data.github_configured) missing.push("GITHUB_TOKEN");
@@ -317,6 +343,42 @@ el.clearBtn.addEventListener("click", async () => {
   appendChatMessage("assistant", "Conversation memory cleared for this session.");
 });
 
+el.keysBtn.addEventListener("click", () => {
+  el.keysModal.classList.remove("hidden");
+});
+
+el.keysCloseBtn.addEventListener("click", () => {
+  el.keysModal.classList.add("hidden");
+});
+
+el.keysForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const payload = {};
+  if (el.customGithubInput.value.trim()) payload.github_token = el.customGithubInput.value.trim();
+  if (el.customGroqInput.value.trim()) payload.groq_api_key = el.customGroqInput.value.trim();
+  await apiJson("/api/session-keys", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  el.customGithubInput.value = "";
+  el.customGroqInput.value = "";
+  el.keysModal.classList.add("hidden");
+  await checkHealth();
+  await connectRepository(`${state.owner}/${state.repo}`);
+});
+
+el.keysResetBtn.addEventListener("click", async () => {
+  await apiJson("/api/session-keys", {
+    method: "POST",
+    body: JSON.stringify({ github_token: "", groq_api_key: "" }),
+  });
+  el.customGithubInput.value = "";
+  el.customGroqInput.value = "";
+  el.keysModal.classList.add("hidden");
+  await checkHealth();
+  await connectRepository(`${state.owner}/${state.repo}`);
+});
+
 document.querySelectorAll(".chip").forEach((chip) => {
   chip.addEventListener("click", () => {
     el.chatInput.value = chip.dataset.prompt || "";
@@ -447,6 +509,16 @@ el.proposeForm.addEventListener("submit", async (e) => {
 
 async function submitApproval(approved) {
   if (!state.activeProposalId) return;
+  let passcode = "";
+  if (approved && state.passcodeRequired) {
+    passcode = window.prompt("Enter PR Approval Passcode (REPOX_PR_PASSCODE):") || "";
+    if (!passcode.trim()) {
+      el.applyResult.classList.remove("hidden");
+      el.applyResult.textContent = "PR creation cancelled (passcode required).";
+      return;
+    }
+  }
+
   el.approvePrBtn.disabled = true;
   el.rejectPrBtn.disabled = true;
   el.applyResult.classList.remove("hidden");
@@ -458,6 +530,7 @@ async function submitApproval(approved) {
       body: JSON.stringify({
         proposal_id: state.activeProposalId,
         approved,
+        passcode,
       }),
     });
     if (!approved) {

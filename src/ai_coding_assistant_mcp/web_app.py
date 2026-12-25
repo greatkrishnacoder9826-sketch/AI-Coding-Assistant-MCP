@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterator
 
 import uvicorn
 from dotenv import load_dotenv
@@ -35,6 +38,7 @@ from ai_coding_assistant_mcp.safe_edits import (
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
+MAX_SESSIONS = 100
 
 
 class InProcessMCPSession:
@@ -62,8 +66,70 @@ class InProcessMCPSession:
         return await self._server.get_prompt(name, arguments)
 
 
+class UserSession:
+    """Isolated per-visitor state (repo context, chat memory, proposals, optional BYO keys)."""
+
+    def __init__(
+        self,
+        session_id: str,
+        mcp_session: InProcessMCPSession,
+        *,
+        llm_factory: Callable[[], GroqLLMClient],
+        github_factory: Callable[[], GitHubClient],
+    ) -> None:
+        self.session_id = session_id
+        self.mcp_session = mcp_session
+        self.default_llm_factory = llm_factory
+        self.default_github_factory = github_factory
+        self.agent: CodingAgent | None = None
+        self.active_owner: str | None = None
+        self.active_repo: str | None = None
+        self.pending_proposals: dict[str, EditProposal] = {}
+        self.github_token: str | None = None
+        self.groq_api_key: str | None = None
+
+    def make_github_client(self) -> GitHubClient:
+        if self.github_token:
+            return GitHubClient(token=self.github_token, load_env=False)
+        return self.default_github_factory()
+
+    def ensure_agent(self) -> CodingAgent:
+        if self.agent is None:
+            llm = (
+                GroqLLMClient(api_key=self.groq_api_key, load_env=False)
+                if self.groq_api_key
+                else self.default_llm_factory()
+            )
+            self.agent = CodingAgent(self.mcp_session, llm, max_rounds=6, max_turns=6)
+        return self.agent
+
+    def update_keys(
+        self,
+        *,
+        github_token: str | None = None,
+        groq_api_key: str | None = None,
+    ) -> None:
+        if github_token is not None:
+            cleaned_gh = github_token.strip()
+            self.github_token = cleaned_gh or None
+        if groq_api_key is not None:
+            cleaned_groq = groq_api_key.strip()
+            if cleaned_groq != (self.groq_api_key or ""):
+                self.groq_api_key = cleaned_groq or None
+                # Recreate agent on next request so the new Groq key takes effect cleanly.
+                self.agent = None
+
+    @contextmanager
+    def scoped_mcp_github_token(self) -> Iterator[None]:
+        token_ctx = mcp_server._request_github_token.set(self.github_token)
+        try:
+            yield
+        finally:
+            mcp_server._request_github_token.reset(token_ctx)
+
+
 class RepoXState:
-    """Holds per-server agent session and pending safe-edit proposals."""
+    """Manages bounded, isolated ``UserSession`` instances across concurrent visitors."""
 
     def __init__(
         self,
@@ -71,20 +137,32 @@ class RepoXState:
         llm_factory: Callable[[], GroqLLMClient] = GroqLLMClient,
         github_factory: Callable[[], GitHubClient] = GitHubClient,
         server: Any = mcp_server.mcp,
+        max_sessions: int = MAX_SESSIONS,
     ) -> None:
         self.llm_factory = llm_factory
         self.github_factory = github_factory
-        self.session = InProcessMCPSession(server)
-        self.agent: CodingAgent | None = None
-        self.active_owner: str | None = None
-        self.active_repo: str | None = None
-        self.pending_proposals: dict[str, EditProposal] = {}
+        self.mcp_session = InProcessMCPSession(server)
+        self.max_sessions = max_sessions
+        self.sessions: OrderedDict[str, UserSession] = OrderedDict()
 
-    def ensure_agent(self) -> CodingAgent:
-        if self.agent is None:
-            llm = self.llm_factory()
-            self.agent = CodingAgent(self.session, llm, max_rounds=6, max_turns=6)
-        return self.agent
+    def get_session(self, request: Request) -> UserSession:
+        raw_id = (request.headers.get("X-RepoX-Session") or "").strip()
+        session_id = raw_id[:64] if raw_id else "default"
+
+        if session_id in self.sessions:
+            self.sessions.move_to_end(session_id)
+            return self.sessions[session_id]
+
+        user_session = UserSession(
+            session_id,
+            self.mcp_session,
+            llm_factory=self.llm_factory,
+            github_factory=self.github_factory,
+        )
+        self.sessions[session_id] = user_session
+        while len(self.sessions) > self.max_sessions:
+            self.sessions.popitem(last=False)
+        return user_session
 
 
 def _parse_repo_input(data: dict[str, Any]) -> tuple[str, str]:
@@ -134,24 +212,56 @@ def create_app(
     async def index(_: Request) -> Response:
         return FileResponse(STATIC_DIR / "index.html")
 
-    async def health(_: Request) -> JSONResponse:
-        has_groq = bool((os.getenv("GROQ_API_KEY") or "").strip())
-        has_github = bool((os.getenv("GITHUB_TOKEN") or "").strip())
+    async def health(request: Request) -> JSONResponse:
+        user_session = state.get_session(request)
+        has_server_groq = bool((os.getenv("GROQ_API_KEY") or "").strip())
+        has_server_github = bool((os.getenv("GITHUB_TOKEN") or "").strip())
+        passcode_required = bool((os.getenv("REPOX_PR_PASSCODE") or "").strip()) and not bool(
+            user_session.github_token
+        )
         return JSONResponse(
             {
                 "brand": "RepoX",
                 "status": "ok",
-                "groq_configured": has_groq,
-                "github_configured": has_github,
+                "groq_configured": has_server_groq or bool(user_session.groq_api_key),
+                "github_configured": has_server_github or bool(user_session.github_token),
+                "using_custom_github": bool(user_session.github_token),
+                "using_custom_groq": bool(user_session.groq_api_key),
+                "passcode_required": passcode_required,
                 "active_repo": (
-                    f"{state.active_owner}/{state.active_repo}"
-                    if state.active_owner and state.active_repo
+                    f"{user_session.active_owner}/{user_session.active_repo}"
+                    if user_session.active_owner and user_session.active_repo
                     else None
                 ),
             }
         )
 
+    async def set_session_keys(request: Request) -> JSONResponse:
+        user_session = state.get_session(request)
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Request body must be a JSON object."}, status_code=400)
+
+        github_token = body.get("github_token") if "github_token" in body else None
+        groq_api_key = body.get("groq_api_key") if "groq_api_key" in body else None
+        user_session.update_keys(
+            github_token=str(github_token) if github_token is not None else None,
+            groq_api_key=str(groq_api_key) if groq_api_key is not None else None,
+        )
+        return JSONResponse(
+            {
+                "updated": True,
+                "using_custom_github": bool(user_session.github_token),
+                "using_custom_groq": bool(user_session.groq_api_key),
+            }
+        )
+
     async def connect_repo(request: Request) -> JSONResponse:
+        user_session = state.get_session(request)
         try:
             body = await request.json()
             owner, repo = _parse_repo_input(body)
@@ -159,15 +269,15 @@ def create_app(
             return JSONResponse({"error": str(exc)}, status_code=400)
 
         try:
-            async with state.github_factory() as client:
+            async with user_session.make_github_client() as client:
                 repo_info = await client.get_repo(owner, repo)
                 branches = await client.list_branches(owner, repo, per_page=10)
                 entries = await client.list_directory(owner, repo, "")
         except (GitHubValidationError, GitHubAPIError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
-        state.active_owner = owner
-        state.active_repo = repo
+        user_session.active_owner = owner
+        user_session.active_repo = repo
 
         overview_lines = [
             f"# {repo_info.get('full_name', f'{owner}/{repo}')}",
@@ -179,9 +289,9 @@ def create_app(
         ]
         overview_text = "\n".join(overview_lines)
 
-        if state.agent is not None:
-            state.agent.active_repo = (owner, repo)
-            state.agent.repo_context = overview_text
+        if user_session.agent is not None:
+            user_session.agent.active_repo = (owner, repo)
+            user_session.agent.repo_context = overview_text
 
         return JSONResponse(
             {
@@ -202,34 +312,39 @@ def create_app(
         )
 
     async def list_files(request: Request) -> JSONResponse:
-        owner = request.query_params.get("owner") or state.active_owner or ""
-        repo = request.query_params.get("repo") or state.active_repo or ""
+        user_session = state.get_session(request)
+        owner = request.query_params.get("owner") or user_session.active_owner or ""
+        repo = request.query_params.get("repo") or user_session.active_repo or ""
         path = request.query_params.get("path", "")
         if not owner or not repo:
             return JSONResponse({"error": "Connect a repository first."}, status_code=400)
 
         try:
-            async with state.github_factory() as client:
+            async with user_session.make_github_client() as client:
                 entries = await client.list_directory(owner, repo, path)
             return JSONResponse({"owner": owner, "repo": repo, "path": path, "entries": entries})
         except (GitHubValidationError, GitHubAPIError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
     async def read_file(request: Request) -> JSONResponse:
-        owner = request.query_params.get("owner") or state.active_owner or ""
-        repo = request.query_params.get("repo") or state.active_repo or ""
+        user_session = state.get_session(request)
+        owner = request.query_params.get("owner") or user_session.active_owner or ""
+        repo = request.query_params.get("repo") or user_session.active_repo or ""
         path = request.query_params.get("path", "")
         if not owner or not repo or not path:
             return JSONResponse({"error": "owner, repo, and path are required."}, status_code=400)
 
         try:
-            async with state.github_factory() as client:
+            async with user_session.make_github_client() as client:
                 file_data = await client.get_file_content(owner, repo, path)
             return JSONResponse(file_data)
         except (GitHubValidationError, GitHubAPIError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
-    async def _maybe_register_agent_proposal(agent: CodingAgent) -> dict[str, Any] | None:
+    async def _maybe_register_agent_proposal(
+        user_session: UserSession,
+        agent: CodingAgent,
+    ) -> dict[str, Any] | None:
         proposals = [
             step
             for step in agent.tool_history
@@ -248,7 +363,7 @@ def create_app(
         if not (p_owner and p_repo and p_path and isinstance(p_content, str)):
             return None
 
-        async with state.github_factory() as client:
+        async with user_session.make_github_client() as client:
             proposal = await create_edit_proposal(
                 client,
                 p_owner,
@@ -258,10 +373,11 @@ def create_app(
                 summary=p_summary,
             )
         pid = uuid.uuid4().hex[:12]
-        state.pending_proposals[pid] = proposal
+        user_session.pending_proposals[pid] = proposal
         return _proposal_to_dict(pid, proposal)
 
     async def chat(request: Request) -> JSONResponse:
+        user_session = state.get_session(request)
         try:
             body = await request.json()
         except Exception:
@@ -271,18 +387,19 @@ def create_app(
         if not message:
             return JSONResponse({"error": "message must not be empty."}, status_code=400)
 
-        owner = str(body.get("owner") or state.active_owner or "").strip()
-        repo = str(body.get("repo") or state.active_repo or "").strip()
+        owner = str(body.get("owner") or user_session.active_owner or "").strip()
+        repo = str(body.get("repo") or user_session.active_repo or "").strip()
 
         try:
-            agent = state.ensure_agent()
-            if owner and repo and agent.active_repo != (owner, repo):
-                try:
-                    await agent.load_repo_context(owner, repo)
-                except Exception:
-                    pass
-            answer = await agent.ask(message)
-            detected_proposal = await _maybe_register_agent_proposal(agent)
+            agent = user_session.ensure_agent()
+            with user_session.scoped_mcp_github_token():
+                if owner and repo and agent.active_repo != (owner, repo):
+                    try:
+                        await agent.load_repo_context(owner, repo)
+                    except Exception:
+                        pass
+                answer = await agent.ask(message)
+                detected_proposal = await _maybe_register_agent_proposal(user_session, agent)
         except LLMClientError as exc:
             return JSONResponse({"error": str(exc)}, status_code=502)
         except (GitHubValidationError, GitHubAPIError, SafeEditError) as exc:
@@ -300,6 +417,7 @@ def create_app(
         )
 
     async def debug_traceback(request: Request) -> JSONResponse:
+        user_session = state.get_session(request)
         try:
             body = await request.json()
         except Exception:
@@ -309,22 +427,23 @@ def create_app(
         if not traceback_text:
             return JSONResponse({"error": "traceback_text must not be empty."}, status_code=400)
 
-        owner = str(body.get("owner") or state.active_owner or "").strip()
-        repo = str(body.get("repo") or state.active_repo or "").strip()
+        owner = str(body.get("owner") or user_session.active_owner or "").strip()
+        repo = str(body.get("repo") or user_session.active_repo or "").strip()
         if not owner or not repo:
             return JSONResponse({"error": "Connect a repository first."}, status_code=400)
 
         try:
-            agent = state.ensure_agent()
-            if agent.active_repo != (owner, repo):
-                try:
-                    await agent.load_repo_context(owner, repo)
-                except Exception:
-                    pass
-            diagnosis = await agent.ask_with_prompt(
-                "debug_error_prompt",
-                {"owner": owner, "repo": repo, "traceback_text": traceback_text},
-            )
+            agent = user_session.ensure_agent()
+            with user_session.scoped_mcp_github_token():
+                if agent.active_repo != (owner, repo):
+                    try:
+                        await agent.load_repo_context(owner, repo)
+                    except Exception:
+                        pass
+                diagnosis = await agent.ask_with_prompt(
+                    "debug_error_prompt",
+                    {"owner": owner, "repo": repo, "traceback_text": traceback_text},
+                )
         except LLMClientError as exc:
             return JSONResponse({"error": str(exc)}, status_code=502)
 
@@ -339,13 +458,14 @@ def create_app(
         )
 
     async def propose_edit_endpoint(request: Request) -> JSONResponse:
+        user_session = state.get_session(request)
         try:
             body = await request.json()
         except Exception:
             return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
 
-        owner = str(body.get("owner") or state.active_owner or "").strip()
-        repo = str(body.get("repo") or state.active_repo or "").strip()
+        owner = str(body.get("owner") or user_session.active_owner or "").strip()
+        repo = str(body.get("repo") or user_session.active_repo or "").strip()
         path = str(body.get("path") or "").strip()
         proposed_content = body.get("proposed_content")
         summary = str(body.get("summary") or "").strip()
@@ -356,7 +476,7 @@ def create_app(
             return JSONResponse({"error": "proposed_content must be a string."}, status_code=400)
 
         try:
-            async with state.github_factory() as client:
+            async with user_session.make_github_client() as client:
                 proposal = await create_edit_proposal(
                     client,
                     owner,
@@ -369,10 +489,11 @@ def create_app(
             return JSONResponse({"error": str(exc)}, status_code=400)
 
         pid = uuid.uuid4().hex[:12]
-        state.pending_proposals[pid] = proposal
+        user_session.pending_proposals[pid] = proposal
         return JSONResponse(_proposal_to_dict(pid, proposal))
 
     async def apply_edit_endpoint(request: Request) -> JSONResponse:
+        user_session = state.get_session(request)
         try:
             body = await request.json()
         except Exception:
@@ -380,34 +501,45 @@ def create_app(
 
         proposal_id = str(body.get("proposal_id") or "").strip()
         approved = bool(body.get("approved", False))
-        proposal = state.pending_proposals.get(proposal_id)
+        proposal = user_session.pending_proposals.get(proposal_id)
         if proposal is None:
             return JSONResponse({"error": "Edit proposal not found or expired."}, status_code=404)
 
+        expected_passcode = (os.getenv("REPOX_PR_PASSCODE") or "").strip()
+        if approved and expected_passcode and not user_session.github_token:
+            supplied_passcode = str(body.get("passcode") or "").strip()
+            if not hmac.compare_digest(supplied_passcode, expected_passcode):
+                return JSONResponse(
+                    {"error": "Invalid or missing PR approval passcode (REPOX_PR_PASSCODE)."},
+                    status_code=403,
+                )
+
         try:
-            async with state.github_factory() as client:
+            async with user_session.make_github_client() as client:
                 if not approved:
                     try:
                         await apply_edit_proposal(client, proposal, approved=False)
                     except SafeEditError as exc:
-                        state.pending_proposals.pop(proposal_id, None)
+                        user_session.pending_proposals.pop(proposal_id, None)
                         return JSONResponse({"applied": False, "message": str(exc)})
 
                 result = await apply_edit_proposal(client, proposal, approved=True)
         except (GitHubValidationError, GitHubAPIError, SafeEditError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
-        state.pending_proposals.pop(proposal_id, None)
+        user_session.pending_proposals.pop(proposal_id, None)
         return JSONResponse(result)
 
-    async def clear_session(_: Request) -> JSONResponse:
-        if state.agent is not None:
-            state.agent.clear_history()
+    async def clear_session(request: Request) -> JSONResponse:
+        user_session = state.get_session(request)
+        if user_session.agent is not None:
+            user_session.agent.clear_history()
         return JSONResponse({"cleared": True, "turn_count": 0})
 
     routes = [
         Route("/", index, methods=["GET"]),
         Route("/api/health", health, methods=["GET"]),
+        Route("/api/session-keys", set_session_keys, methods=["POST"]),
         Route("/api/connect", connect_repo, methods=["POST"]),
         Route("/api/files", list_files, methods=["GET"]),
         Route("/api/file", read_file, methods=["GET"]),
@@ -422,9 +554,12 @@ def create_app(
 
 
 def main() -> None:
-    """Launch the RepoX web UI server on localhost:8000."""
+    """Launch the RepoX web UI server (supports HOST and PORT env vars for cloud deploy)."""
+    port_raw = os.getenv("PORT", str(DEFAULT_PORT))
+    port = int(port_raw)
+    host = os.getenv("HOST") or ("0.0.0.0" if os.getenv("PORT") else DEFAULT_HOST)
     app = create_app()
-    uvicorn.run(app, host=DEFAULT_HOST, port=DEFAULT_PORT, log_level="info")
+    uvicorn.run(app, host=host, port=port, log_level="info")
 
 
 if __name__ == "__main__":

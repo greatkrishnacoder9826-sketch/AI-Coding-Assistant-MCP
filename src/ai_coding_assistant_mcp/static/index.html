@@ -124,6 +124,9 @@
           <span class="dot"></span>
           <span id="health-text">Checking...</span>
         </div>
+        <button id="keys-btn" type="button" class="btn btn-ghost" title="Use your own GitHub/Groq tokens for this session">
+          Session Keys
+        </button>
         <button id="clear-btn" type="button" class="btn btn-ghost" title="Clear conversation memory">
           Clear Memory
         </button>
@@ -321,6 +324,37 @@ NameError: name &#39;z&#39; is not defined'
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Optional Bring-Your-Own Session Keys Modal for Friends -->
+  <div id="keys-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="keys-modal-title">
+    <div class="glass-panel modal-card">
+      <div class="gate-header">
+        <div>
+          <span class="welcome-badge">ISOLATED SESSION KEYS</span>
+          <h3 id="keys-modal-title">Optional Bring-Your-Own Tokens</h3>
+        </div>
+        <button id="keys-close-btn" type="button" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <p class="muted">
+        Leave blank to use the Space's shared demo config. Paste your own GitHub PAT to inspect
+        private repos or open PRs on your own repositories (stored in memory for your session only).
+      </p>
+      <form id="keys-form" class="stack-form">
+        <div>
+          <label class="field-label" for="custom-github-input">GitHub Token (optional)</label>
+          <input id="custom-github-input" type="password" placeholder="github_pat_... (leave blank to keep/use server default)" autocomplete="off" />
+        </div>
+        <div>
+          <label class="field-label" for="custom-groq-input">Groq API Key (optional)</label>
+          <input id="custom-groq-input" type="password" placeholder="gsk_... (leave blank to keep/use server default)" autocomplete="off" />
+        </div>
+        <div class="form-actions">
+          <button id="keys-reset-btn" type="button" class="btn btn-ghost">Reset to Server Defaults</button>
+          <button type="submit" class="btn btn-green">Save Session Keys</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <script src="/static/app.js"></script>

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 
 from mcp.server.mcpserver import MCPServer
 
@@ -32,6 +33,15 @@ mcp = MCPServer(
 )
 
 _client_factory: Callable[[], GitHubClient] = GitHubClient
+_request_github_token: ContextVar[str | None] = ContextVar("repox_github_token", default=None)
+
+
+def _build_github_client() -> GitHubClient:
+    """Return a request-scoped GitHubClient if a session token override is active."""
+    override_token = _request_github_token.get()
+    if override_token:
+        return GitHubClient(token=override_token, load_env=False)
+    return _client_factory()
 
 
 def _format_controlled_error(action: str, exc: Exception) -> str:
@@ -45,7 +55,7 @@ def _format_controlled_error(action: str, exc: Exception) -> str:
 async def list_repo_files(owner: str, repo: str, path: str = "") -> str:
     """List files and directories inside a GitHub repository directory."""
     try:
-        async with _client_factory() as client:
+        async with _build_github_client() as client:
             entries = await client.list_directory(owner, repo, path)
     except (GitHubValidationError, GitHubAPIError) as exc:
         return _format_controlled_error("listing repository files", exc)
@@ -68,7 +78,7 @@ async def list_repo_files(owner: str, repo: str, path: str = "") -> str:
 async def read_repo_file(owner: str, repo: str, path: str) -> str:
     """Read and return the UTF-8 text content of a file in a GitHub repository."""
     try:
-        async with _client_factory() as client:
+        async with _build_github_client() as client:
             file_data = await client.get_file_content(owner, repo, path)
     except (GitHubValidationError, GitHubAPIError) as exc:
         return _format_controlled_error("reading repository file", exc)
@@ -89,7 +99,7 @@ async def search_repo_code(
 ) -> str:
     """Search across source files in a GitHub repository and return matching lines."""
     try:
-        async with _client_factory() as client:
+        async with _build_github_client() as client:
             matches = await search_code_in_repo(
                 client,
                 owner,
@@ -127,7 +137,7 @@ async def inspect_error(owner: str, repo: str, traceback_text: str) -> str:
         )
 
     try:
-        async with _client_factory() as client:
+        async with _build_github_client() as client:
             tree = await client.get_tree(owner, repo, ref="HEAD", recursive=True)
             repo_paths = [
                 str(item.get("path") or "")
@@ -187,7 +197,7 @@ async def propose_edit(
 ) -> str:
     """Create a read-only edit proposal with a unified diff (never writes or opens a PR)."""
     try:
-        async with _client_factory() as client:
+        async with _build_github_client() as client:
             proposal = await create_edit_proposal(
                 client,
                 owner,
@@ -224,7 +234,7 @@ async def propose_edit(
 async def get_repo_overview(owner: str, repo: str) -> str:
     """Return a concise overview of a GitHub repository's metadata and branches."""
     try:
-        async with _client_factory() as client:
+        async with _build_github_client() as client:
             repo_data = await client.get_repo(owner, repo)
             branches = await client.list_branches(owner, repo, per_page=10)
     except (GitHubValidationError, GitHubAPIError) as exc:
