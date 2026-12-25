@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: repox-mcp
+    runtime: python
+    plan: free
+    buildCommand: pip install --upgrade pip && pip install .
+    startCommand: uvicorn ai_coding_assistant_mcp.web_app:create_app --factory --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: REPOX_PR_PASSCODE
+        sync: false

@@ -1,13 +1,3 @@
----
-title: RepoX
-emoji: 🔥
-colorFrom: red
-colorTo: yellow
-sdk: docker
-app_port: 7860
-pinned: false
----
-
 <div align="center">
 
 # RepoX — AI Coding Assistant with MCP
@@ -131,13 +121,13 @@ uv run ai-coding-assistant-mcp Krishna19960/test-buggy-repo
 ```
 Then open `http://127.0.0.1:8000` in your browser.
 
-### 5. Deploy Free on Hugging Face Spaces (Docker)
-1. Create a new Space on Hugging Face (`SDK: Docker`, `Blank`).
-2. Add Secrets in Space **Settings → Variables and secrets**:
+### 5. Deploy Free on Render
+1. Push this repository to GitHub (`render.yaml` is already configured for Python 3.12 + `uvicorn`).
+2. In [Render Dashboard](https://dashboard.render.com), click **New → Blueprint** (or **New → Web Service**) and select this repository.
+3. Add your environment variables:
    - `GROQ_API_KEY`
-   - `GITHUB_TOKEN` (Fine-Grained PAT scoped strictly to your demo repo)
-   - `REPOX_PR_PASSCODE` *(recommended for public Spaces so visitors cannot open PRs without your passcode)*
-3. Push this repository to your Hugging Face Space remote (`Dockerfile` + `README.md` YAML metadata are already configured for port `7860`).
+   - `GITHUB_TOKEN` (Fine-Grained PAT scoped strictly to your demo repo, or read-only for public repos)
+   - `REPOX_PR_PASSCODE` *(optional: protects shared-token PR creation while allowing friends to use their own token via **Session Keys**)*
 
 ### 6. Run Tests & Portfolio Demo
 ```powershell
