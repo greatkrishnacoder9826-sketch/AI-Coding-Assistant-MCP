@@ -101,6 +101,22 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
         uris = {str(t.uri_template) for t in templates}
         self.assertIn("repo://{owner}/{repo}/overview", uris)
 
+        prompts = await mcp_server.mcp.list_prompts()
+        prompt_names = {p.name for p in prompts}
+        self.assertEqual(prompt_names, {"code_review_prompt", "debug_error_prompt"})
+
+        review_res = await mcp_server.mcp.get_prompt(
+            "code_review_prompt",
+            {"owner": "octocat", "repo": "demo", "path": "app.py"},
+        )
+        self.assertIn("app.py", review_res.messages[0].content.text)
+
+        debug_res = await mcp_server.mcp.get_prompt(
+            "debug_error_prompt",
+            {"owner": "octocat", "repo": "demo", "traceback_text": "NameError: x"},
+        )
+        self.assertIn("NameError: x", debug_res.messages[0].content.text)
+
     async def test_tools_and_overview_resource_success(self) -> None:
         with patch.object(mcp_server, "_client_factory", self._mock_factory):
             listed = await mcp_server.list_repo_files("octocat", "demo")

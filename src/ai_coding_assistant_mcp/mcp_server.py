@@ -247,6 +247,46 @@ async def get_repo_overview(owner: str, repo: str) -> str:
     )
 
 
+@mcp.prompt(
+    name="code_review_prompt",
+    description="Reusable code-review instructions for a specific file in a GitHub repository.",
+)
+def code_review_prompt(owner: str, repo: str, path: str) -> str:
+    """Return structured instructions for reviewing a file (use only when requested)."""
+    return (
+        f"Perform a thorough, evidence-based code review of `{path}` in `{owner}/{repo}`.\n"
+        "Steps:\n"
+        f"1. Call `read_repo_file` on `{owner}/{repo}` with path `{path}`.\n"
+        "2. Check for correctness bugs, edge cases, input validation, and error handling.\n"
+        "3. Report findings with exact line references from the file.\n"
+        "4. If a fix is needed, propose a minimal change using `propose_edit` (do not apply without approval)."
+    )
+
+
+@mcp.prompt(
+    name="debug_error_prompt",
+    description="Reusable debugging instructions for diagnosing a Python traceback in a repository.",
+)
+def debug_error_prompt(owner: str, repo: str, traceback_text: str = "") -> str:
+    """Return structured debugging instructions (use only when requested)."""
+    tb_section = (
+        f"\nTraceback:\n```text\n{traceback_text.strip()}\n```\n"
+        if traceback_text.strip()
+        else "\nAsk the user for the traceback if none was provided yet.\n"
+    )
+    return (
+        f"Diagnose a Python error in `{owner}/{repo}`.\n"
+        "Use `inspect_error` (and `read_repo_file` / `search_repo_code` if needed) to gather source evidence.\n"
+        f"{tb_section}"
+        "Format your diagnosis into 5 sections:\n"
+        "1. What the error says\n"
+        "2. Likely cause\n"
+        "3. Evidence from source code\n"
+        "4. Minimal suggested fix (do not auto-apply)\n"
+        "5. What still needs verification"
+    )
+
+
 def main() -> None:
     """Run the MCP server over stdio."""
     mcp.run(transport="stdio")
